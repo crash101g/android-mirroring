@@ -32,7 +32,9 @@ android-mirroring - show and control an Android phone on this PC
                                      Undo what it set up. --dry-run only lists it
 
 While it's open: Escape leaves full screen, F11 switches it, and left Alt+Q closes the phone.
-With --no-control, double-clicking the picture switches full screen too.
+The Menu button turns mouse and keyboard control on or off. Move the mouse to an
+edge of the picture to see it. When control is off,
+double-clicking the picture switches full screen too.
 H
 }
 note() { # desktop message when started from the launcher, where there's no terminal
@@ -280,15 +282,21 @@ phone_start() {
   fi
   prepare_scrcpy; mkdir -p "$LOGS"
   # use the PC's own adb: a second version would restart the adb server and drop other devices
-  # Escape and double-click need an X11 window: Wayland doesn't let lib/fullscreen-keys.py see another program's keys
-  local driver=${SDL_VIDEO_DRIVER:-} double=
+  # Wi-Fi delivers sound and picture unevenly, and scrcpy's 50 ms reserve of sound runs out. Hold more. Delaying the
+  # picture to match would make control feel slow, so only do that when view-only. Options from the user come later and win
+  local smooth=()
+  if [[ $PHONE == *:* || $PHONE == *._adb-tls* ]]; then
+    if [[ " $* " == *" --no-control "* || " $* " == *" -n "* ]]; then smooth=(--audio-buffer=200 --video-buffer=150)
+    else smooth=(--audio-buffer=120); fi
+  fi
+  # the menu, Escape and double-click need an X11 window: Wayland doesn't let lib/phone-menu.py add to another program's
+  local driver=${SDL_VIDEO_DRIVER:-}
   [ -n "$driver" ] || [ -z "${DISPLAY:-}" ] || driver=x11
   [ -z "$driver" ] || export SDL_VIDEO_DRIVER="$driver"
-  [[ " $* " != *" --no-control "* ]] || double=--double-click  # otherwise double-clicks belong to the phone
   ADB=$(command -v adb) SCRCPY_SERVER_PATH=$SCRCPY/scrcpy-server SCRCPY_ICON_PATH=$ROOT/icons/android-mirroring.png \
-    setsid stdbuf -oL "$SCRCPY/scrcpy" --serial "$PHONE" --window-title "Android Mirroring" "$@" </dev/null >"$LOGS/phone.log" 2>&1 &
+    setsid stdbuf -oL "$SCRCPY/scrcpy" --serial "$PHONE" --window-title "Android Mirroring" "${smooth[@]}" "$@" </dev/null >"$LOGS/phone.log" 2>&1 &
   pid=$!
-  [ "$driver" != x11 ] || setsid /usr/bin/python3 -I "$ROOT/lib/fullscreen-keys.py" "$pid" $double </dev/null >"$LOGS/keys.log" 2>&1 &
+  [ "$driver" != x11 ] || setsid /usr/bin/python3 -I "$ROOT/lib/phone-menu.py" "$pid" "$ROOT/android-mirroring" "$PHONE" "$@" </dev/null >"$LOGS/menu.log" 2>&1 &
   for i in $(seq 1 50); do
     grep -qE 'Texture.*: [0-9]+x' "$LOGS/phone.log" && { say "Showing the phone on this PC. Close its window to stop."; return; }
     kill -0 "$pid" 2>/dev/null || die "the phone couldn't be shown: $(grep -E 'ERROR|unrecognized|requires' "$LOGS/phone.log" | head -1 | sed -E 's/^ERROR: *//; s/^[^ ]*scrcpy: //'). See: android-mirroring logs"
@@ -360,6 +368,7 @@ cmd_uninstall() {
 c=${1:-}; shift || true
 case $c in
   guide) phone_guide --fullscreen --no-control ;; _open) phone_open "$@" ;;
+  _restart) phone_stop; phone_start "$@" ;;  # for lib/phone-menu.py
   setup) phone_setup "$@" ;; wifi-off) wifi_off ;;
   start) phone_start "$@" ;; pair) phone_pair "$@" ;; check) cmd_check ;; stop) phone_stop ;;
   logs) cat "$LOGS/phone.log" 2>/dev/null || say "no log yet" ;; launcher) cmd_launcher ;; uninstall) cmd_uninstall "$@" ;;

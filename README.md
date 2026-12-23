@@ -22,16 +22,21 @@ The icon points to this folder. If you move the folder, run step 1 again.
 |---|---|
 | Leave full screen | Escape |
 | Switch full screen | Double-click the picture, or F11 |
+| Control the phone with this PC's mouse and keyboard | Move the mouse to an edge of the picture, then **Menu** (top left) > **Mouse and keyboard control** |
 | Close it | Left Alt+Q, or close the window |
 
-The icon opens the phone view-only. Right-click it to control the phone from this PC, set up another phone, or see
-the instructions again. When you're controlling the phone, double-clicks go to the phone, so use F11 instead.
+Control is off each time you open the app. Switching it closes the phone and opens it again, which takes a few seconds.
+While it's on, double-clicks go to the phone, so use F11 for full screen.
+
+Right-click the app icon to open the phone with control already on, set up another phone, or see the instructions again.
 
 ## If something goes wrong
 
 - **It keeps looking for the phone:** check that Wireless debugging is on, and that both are on the same Wi-Fi. Guest
   networks and VPNs often stop them seeing each other.
 - **The picture stops:** the phone's screen has turned off. Wake it, or set a longer screen timeout on the phone.
+- **The sound still skips over Wi-Fi:** hold more of it back, for example
+  `./android-mirroring start --fullscreen --no-control --audio-buffer=300 --video-buffer=250`. A USB cable is steadiest.
 - **Anything else:** run `./android-mirroring check` or `./android-mirroring logs`.
 
 ## Other commands

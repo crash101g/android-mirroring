@@ -31,9 +31,11 @@ PAGES = {
 \u2022  <b>Double-click</b> the picture, or press <b>F11</b>, to switch full screen
 \u2022  <b>Left Alt+Q</b>, or closing the window, stops it
 
-The phone is view-only: this PC's mouse and keyboard don't affect it. The picture stops if the phone's screen turns off.
+<b>To control the phone from this PC,</b> move the mouse to an edge of the picture, click the <b>Menu</b> button that appears at the top left, and switch on <b>Mouse and keyboard control</b>. The phone closes and opens again to switch. It's off each time you open the app. While it's on, double-clicks go to the phone, so use F11.
 
-<b>Right-click the app icon</b> to control the phone from this PC, set up another phone, or see this page again.""",
+The picture stops if the phone's screen turns off.
+
+<b>Right-click the app icon</b> to set up another phone or see this page again.""",
               "", None, "ready", "Show my phone"),
     "ready": ("Getting ready", "Checking this PC. The first time, this also downloads scrcpy, which shows the phone.",
               "One moment...", None, None, None),
