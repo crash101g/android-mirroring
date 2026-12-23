@@ -1,0 +1,339 @@
+#!/bin/bash
+# android-mirroring: show and control an Android phone on this PC, over Wi-Fi or USB, using scrcpy.
+set -u
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+VENDOR=$ROOT/vendor LOGS=$ROOT/logs
+SCRCPY_URL=https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-linux-x86_64-v5.2.tar.gz
+SCRCPY_TGZ=$VENDOR/scrcpy-linux-x86_64-v5.2.tar.gz
+SCRCPY=$VENDOR/scrcpy-linux-x86_64-v5.2
+PHONE_ID=$ROOT/phone-id  # the name of the phone paired over Wi-Fi
+PHONE_WIFI=$ROOT/phone-wifi  # "usb-serial serial ip:port" of the phone set up by USB to work over Wi-Fi
+LAUNCHER=$HOME/.local/share/applications/android-mirroring.desktop
+ICON=$HOME/.local/share/icons/hicolor/scalable/apps/android-mirroring.svg
+
+usage() { cat <<'H'
+android-mirroring - show and control an Android phone on this PC
+
+  android-mirroring setup [--wifi | --no-wifi]
+                                     Start here: get everything ready, using a USB cable.
+                                     Asks whether to also allow Wi-Fi without the cable
+  android-mirroring wifi-off         Stop allowing Wi-Fi access that setup turned on
+  android-mirroring start [options]  Show the phone, by USB or Wi-Fi. Options go to
+                                     scrcpy, for example --fullscreen
+  android-mirroring pair [--code]    Pair a phone over Wi-Fi (once) with a QR code,
+                                     or with a 6-digit code in the terminal
+  android-mirroring check            Say whether the phone is ready
+  android-mirroring stop             Close the phone window
+  android-mirroring logs             Show the log from the last run
+  android-mirroring launcher         Add Android Mirroring to the app list
+  android-mirroring uninstall [--dry-run] [--yes]
+                                     Undo what it set up. --dry-run only lists it
+
+While it's open: F11 switches full-screen, left Alt+Q closes it.
+H
+}
+note() { # desktop message when started from the launcher, where there's no terminal
+  [ -t 1 ] && return 0
+  gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+    --method org.freedesktop.Notifications.Notify "Android Mirroring" 0 android-mirroring "Android Mirroring" "$*" '[]' '{}' 8000 >/dev/null 2>&1
+  return 0
+}
+say() { echo "$*"; }
+die() { echo "android-mirroring: $*" >&2; note "$*"; exit 1; }
+row() { printf '  %-5s %s\n' "$1" "$2"; }
+
+fetch() { # url file: download if missing, and always verify the checksum
+  local want; want=$(awk -v f="vendor/${2##*/}" '$2==f{print $1}' "$ROOT/SHA256SUMS")
+  [ -n "$want" ] || die "no checksum recorded for ${2##*/}"
+  if [ ! -f "$2" ]; then
+    say "Downloading ${2##*/}..."; mkdir -p "$VENDOR"
+    curl -fL --progress-bar -o "$2.part" "$1" || { rm -f "$2.part"; die "download failed: $1"; }
+    if [ "$(sha256sum < "$2.part" | cut -d' ' -f1)" != "$want" ]; then
+      rm -f "$2.part"; die "the download of ${2##*/} doesn't match the recorded checksum, so it was deleted. The project may have replaced its release."
+    fi
+    mv "$2.part" "$2"
+  fi
+  [ "$(sha256sum < "$2" | cut -d' ' -f1)" = "$want" ] || die "$2 doesn't match its recorded checksum; not using it"
+}
+phone_pid() { pgrep -u "$UID" -f "^$SCRCPY/scrcpy( |\$)" | head -1; }
+mdns() { # list "name ip:port" for an adb service on the home network
+  timeout 6 avahi-browse -rtp "$1" 2>/dev/null | awk -F';' '$1=="=" && $3=="IPv4" {print $4, $8":"$9}' | sort -u
+}
+adb_list() { timeout 10 adb devices -l 2>/dev/null; }
+prop() { timeout 5 adb -s "$1" shell getprop "$2" </dev/null 2>/dev/null | tr -d '\r'; }
+on_usb() { adb_list | awk -v s="$1" '$1==s && $2=="device" && / usb:/ {found=1} END {exit !found}'; }
+adb_mode() { # serial, then "tcpip 5555" or "usb": restart the phone's side of adb, and wait for it to come back
+  local s=$1; shift
+  timeout 10 adb -s "$s" "$@" >/dev/null 2>&1 || return 1
+  sleep 1; timeout 15 adb -s "$s" wait-for-device >/dev/null 2>&1
+}
+wifi_connect() { # serial ip:port: connect, and make sure it's that phone and not another one at its old address
+  if [ "$(timeout 5 adb -s "$2" get-state 2>/dev/null)" != device ]; then
+    timeout 5 adb disconnect "$2" >/dev/null 2>&1
+    timeout 5 adb connect "$2" >/dev/null 2>&1
+    [ "$(timeout 5 adb -s "$2" get-state 2>/dev/null)" = device ] || return 1
+  fi
+  [ "$(prop "$2" ro.serialno)" = "$1" ]
+}
+wifi_on() { # usb serial: let this phone be used over Wi-Fi until it restarts, and remember it. Only with the user's OK
+  local usb=$1 serial ip i opened= line
+  on_usb "$usb" || { WHY="the phone isn't connected by USB"; return 1; }
+  serial=$(prop "$usb" ro.serialno)
+  ip=$(timeout 5 adb -s "$usb" shell ip -4 route </dev/null 2>/dev/null | tr -d '\r' |
+    awk '/ dev wlan/ {for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}')
+  [ -n "$serial" ] && [[ $ip =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { WHY="the phone isn't on Wi-Fi. Connect it to the same Wi-Fi as this PC"; return 1; }
+  if [ "$(prop "$usb" service.adb.tcp.port)" != 5555 ]; then
+    opened=1
+    adb_mode "$usb" tcpip 5555 || { WHY="the phone didn't switch on Wi-Fi access. Unplug it, plug it back in and try again"; return 1; }
+  fi
+  for i in 1 2 3 4 5; do
+    if wifi_connect "$serial" "$ip:5555"; then
+      line="$usb $serial $ip:5555"
+      [ "$(cat "$PHONE_WIFI" 2>/dev/null)" = "$line" ] || echo "$line" > "$PHONE_WIFI"
+      return 0
+    fi
+    sleep 1
+  done
+  [ -z "$opened" ] || adb_mode "$usb" usb  # it's no use, so don't leave it open
+  WHY="this PC can't reach the phone over Wi-Fi. Check that both are on the same Wi-Fi (guest networks often block this), and that you ticked \"Always allow from this computer\""
+  return 1
+}
+wifi_saved() { # sets PHONE to the phone that wifi_on remembered
+  local usb serial addr new
+  read -r usb serial addr < "$PHONE_WIFI"
+  wifi_connect "$serial" "$addr" && { PHONE=$addr; return 0; }
+  if command -v avahi-browse >/dev/null; then  # the network may have given it a new address
+    new=$(mdns _adb._tcp | awk -v n="adb-$serial" '$1==n {print $2; exit}')
+    if [ -n "$new" ] && [ "$new" != "$addr" ] && wifi_connect "$serial" "$new"; then
+      echo "$usb $serial $new" > "$PHONE_WIFI.new" && touch -r "$PHONE_WIFI" "$PHONE_WIFI.new" && mv "$PHONE_WIFI.new" "$PHONE_WIFI"
+      PHONE=$new; return 0
+    fi
+  fi
+  WHY="your phone isn't answering over Wi-Fi. If it has restarted, plug it in by USB once. Otherwise check that it's on the same Wi-Fi as this PC"
+  return 1
+}
+wifi_off() { # close the Wi-Fi access wifi_on opened, and forget it
+  local usb serial addr target= PHONE= WHY=
+  [ -f "$PHONE_WIFI" ] || { say "Wi-Fi access from setup isn't on."; return 0; }
+  read -r usb serial addr < "$PHONE_WIFI"
+  if on_usb "$usb"; then target=$usb; elif wifi_saved; then target=$PHONE; fi
+  if [ -n "$target" ] && timeout 10 adb -s "$target" usb >/dev/null 2>&1; then say "Wi-Fi access is off."
+  else say "Couldn't reach the phone to turn Wi-Fi access off. Restart the phone to turn it off."; fi
+  timeout 5 adb disconnect "$addr" >/dev/null 2>&1
+  rm -f "$PHONE_WIFI"
+}
+phone_wifi() { # sets PHONE to the phone last set up for Wi-Fi, by setup or by pairing
+  local id serial=
+  id=$(head -1 "$PHONE_ID" 2>/dev/null)
+  if [ -f "$PHONE_WIFI" ]; then
+    read -r _ serial _ < "$PHONE_WIFI"
+    if [ -z "$id" ] || [[ $id == "adb-$serial-"* ]] || [ "$PHONE_WIFI" -nt "$PHONE_ID" ]; then
+      wifi_saved && return 0
+      [[ -n $id && $id == "adb-$serial-"* ]] || return 1  # a different phone was paired earlier: don't show that one
+    fi
+  fi
+  phone_paired
+}
+phone_paired() { # sets PHONE to the paired phone, connecting to it if needed
+  local id addr
+  id=$(head -1 "$PHONE_ID" 2>/dev/null)
+  [ -n "$id" ] || { WHY="no phone found. Plug it in by USB with USB debugging on, or run this in a terminal: android-mirroring setup"; return 1; }
+  PHONE=$(adb_list | awk -v id="$id" 'index($1, id)==1 && $2=="device" {print $1; exit}')  # adb may have connected by itself
+  [ -z "$PHONE" ] || return 0
+  command -v avahi-browse >/dev/null || { WHY="avahi-browse isn't installed (sudo apt install avahi-utils)"; return 1; }
+  addr=$(mdns _adb-tls-connect._tcp | awk -v id="$id" '$1==id {print $2; exit}')
+  [ -n "$addr" ] || { WHY="your phone isn't on this network with Wireless debugging on. Turn it on in Developer options, or plug the phone in by USB"; return 1; }
+  timeout 10 adb connect "$addr" >/dev/null 2>&1
+  [ "$(timeout 5 adb -s "$addr" get-state 2>/dev/null)" = device ] || { WHY="found your phone, but it refused the connection. Pair it again: android-mirroring pair"; return 1; }
+  PHONE=$addr
+}
+phone_find() { # sets PHONE to the serial of the phone to show, or WHY to the reason it can't
+  command -v adb >/dev/null || { WHY="adb isn't installed (sudo apt install adb)"; return 1; }
+  local list
+  if [ -n "${MIRROR_SERIAL:-}" ]; then
+    list=$(adb_list | awk -v s="$MIRROR_SERIAL" '$1==s')
+    [ -n "$list" ] || { WHY="$MIRROR_SERIAL isn't connected (see: adb devices)"; return 1; }
+  else
+    list=$(adb_list | grep -E ' usb:')
+    [ -n "$list" ] || { phone_wifi; return; }
+  fi
+  [ "$(grep -c . <<<"$list")" = 1 ] || { WHY="more than one Android device is plugged in. Unplug the others, or set MIRROR_SERIAL to a serial from: adb devices"; return 1; }
+  case $list in
+    *unauthorized*) WHY="the phone hasn't approved this PC. Unlock it, tap Allow on \"Allow USB debugging?\", then try again"; return 1 ;;
+    *"no permissions"*) WHY="this PC isn't allowed to use the phone's USB connection. Unplug it and plug it back in"; return 1 ;;
+    *" device "*) PHONE=${list%%[[:space:]]*} ;;
+    *) WHY="the phone isn't ready. Unlock it, unplug it and plug it back in"; return 1 ;;
+  esac
+}
+pair_with() { # address, with the code on stdin: pair, and remember which phone it was
+  local out id
+  out=$(timeout 20 adb pair "$1" 2>&1)
+  id=$(sed -nE 's/.*Successfully paired.*\[guid=([A-Za-z0-9_-]+)\].*/\1/p' <<<"$out")
+  [ -n "$id" ] && echo "$id" > "$PHONE_ID"
+}
+have_window() { [ -z "${MIRROR_NO_WINDOW:-}" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && command -v avahi-browse >/dev/null && command -v adb >/dev/null &&
+  /usr/bin/python3 -I -c 'import gi; gi.require_version("Gtk", "4.0")' 2>/dev/null; }
+phone_window() { exec /usr/bin/python3 "$ROOT/lib/phone-window.py" "$ROOT/android-mirroring" "$@"; }
+phone_pair() {
+  [ "${1:-}" != --code ] && have_window && phone_window --pair --fullscreen
+  local addr= i code PHONE= WHY=
+  command -v adb >/dev/null || die "adb isn't installed (sudo apt install adb)"
+  command -v avahi-browse >/dev/null || die "avahi-browse isn't installed (sudo apt install avahi-utils)"
+  [ -t 0 ] || [ -n "${MIRROR_TEST:-}" ] || die "pairing asks for a code, so run it in a terminal: android-mirroring pair"
+  say "On the phone, on the same Wi-Fi as this PC:"
+  say "  Settings > System > Developer options > Wireless debugging: turn it on and tap its name"
+  say "  Tap \"Pair device with pairing code\" and leave that box open"
+  say "Looking for the phone (up to 2 minutes)..."
+  for i in $(seq 1 60); do
+    addr=$(mdns _adb-tls-pairing._tcp); [ -n "$addr" ] && break; sleep 1
+  done
+  [ -n "$addr" ] || die "no phone found. Check that the pairing box is open and that both are on the same Wi-Fi"
+  [ "$(grep -c . <<<"$addr")" = 1 ] || die "more than one phone is waiting to pair. Close the pairing box on the others"
+  addr=${addr##* }
+  say "Found a phone at ${addr%:*}. Check that this matches the address on the phone."
+  read -rp "6-digit code from the phone: " code || die "no code entered"
+  [[ $code =~ ^[0-9]{6}$ ]] || die "that isn't a 6-digit code"
+  pair_with "$addr" <<<"$code" || die "pairing failed. The code changes each time the box opens, so close it, open it again and retry"
+  say "Paired."
+  for i in 1 2 3 4; do phone_wifi && { say "Connected. Run: android-mirroring start"; return; }; sleep 1; done
+  say "Paired, but not connected yet: $WHY"
+}
+phone_setup() {
+  local wifi=ask a missing= PHONE= WHY= last= i r
+  for a in "$@"; do case $a in --wifi) wifi=yes ;; --no-wifi) wifi=no ;; *) die "unknown option for setup: $a" ;; esac; done
+  say "1. Checking this PC"
+  command -v adb >/dev/null || missing="$missing adb"
+  command -v curl >/dev/null || missing="$missing curl"
+  command -v avahi-browse >/dev/null || missing="$missing avahi-utils"
+  /usr/bin/python3 -I -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' 2>/dev/null || missing="$missing python3-gi gir1.2-gtk-4.0"
+  if [ -n "$missing" ]; then
+    say "   Some tools are missing. Install them with:"
+    say "     sudo apt install$missing"
+    case "$missing " in *" adb "*|*" curl "*) die "install those, then run this again: android-mirroring setup" ;; esac
+    say "   Carrying on: those are only needed for QR pairing and for finding the phone if its address changes."
+  fi
+  prepare_scrcpy; cmd_launcher
+  say "2. Connecting your phone"
+  for i in $(seq 1 300); do
+    PHONE= WHY=
+    if adb_list | grep -qE ' usb:'; then phone_find && break; else WHY=none; fi
+    if [ "$WHY" != "$last" ]; then
+      last=$WHY
+      if [ "$WHY" = none ]; then
+        say "   On the phone:"
+        say "     a. Open Settings > About phone and tap Build number seven times"
+        say "        (on Samsung it's under About phone > Software information)"
+        say "     b. Search Settings for \"USB debugging\" and turn it on"
+        say "     c. Plug the phone into this PC with a USB cable that carries data"
+        say "   Waiting for the phone (up to 5 minutes)..."
+      elif [[ $WHY == *"approved this PC"* ]]; then
+        say "   Found it. Unlock the phone, tick \"Always allow from this computer\" and tap Allow."
+      else say "   Not ready: $WHY"; fi
+    fi
+    sleep 1
+  done
+  [ -n "$PHONE" ] || die "no phone was ready in time. Run this again when it's plugged in: android-mirroring setup"
+  say "   Your phone is connected."
+  say "3. Using it without the cable"
+  if [ "$wifi" = ask ]; then
+    wifi=no
+    if [ -t 0 ]; then
+      say "   This PC can also reach the phone over Wi-Fi, without Wireless debugging."
+      say "   The connection isn't encrypted, and the phone accepts connections on any network it joins until"
+      say "   it restarts, though it asks you before trusting another PC. Use it only on networks you trust."
+      read -rp "   Allow it? [y/N] " r && [[ $r == [yY]* ]] && wifi=yes
+    fi
+  fi
+  if [ "$wifi" = yes ]; then
+    say "   Turning on Wi-Fi access..."
+    wifi_on "$PHONE" || die "USB is ready, but Wi-Fi isn't: $WHY. Then run: android-mirroring setup"
+    say "   Done. You can unplug the phone. After it restarts, plug it in and start Android Mirroring once to renew this."
+    say "   To turn it off: android-mirroring wifi-off"
+  else say "   Left as it is. To allow it later: android-mirroring setup --wifi"; fi
+  say "Ready. Open Android Mirroring from the app list, or run: android-mirroring start"
+}
+prepare_scrcpy() {
+  [ -x "$SCRCPY/scrcpy" ] && [ -f "$SCRCPY/scrcpy-server" ] && return
+  fetch "$SCRCPY_URL" "$SCRCPY_TGZ"
+  local tmp; tmp=$(mktemp -d "$VENDOR/unpack.XXXX") || die "can't write to $VENDOR"
+  tar -xzf "$SCRCPY_TGZ" -C "$tmp" && [ -x "$tmp/${SCRCPY##*/}/scrcpy" ] || { rm -rf "$tmp"; die "could not unpack scrcpy"; }
+  rm -rf "$SCRCPY"; mv "$tmp/${SCRCPY##*/}" "$SCRCPY"; rmdir "$tmp"
+}
+phone_start() {
+  local PHONE= WHY= pid i
+  [ -z "$(phone_pid)" ] || { say "The phone is already showing on this PC."; return; }
+  [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || die "no desktop session found; run this from the desktop"
+  if ! phone_find; then
+    [ ! -t 1 ] && [ -z "${MIRROR_SERIAL:-}" ] && have_window && phone_window "$@"  # started from the app list
+    die "$WHY"
+  fi
+  if [ -f "$PHONE_WIFI" ] && [ "$(cut -d' ' -f1 "$PHONE_WIFI")" = "$PHONE" ]; then  # plugged in: renew the Wi-Fi access they allowed
+    wifi_on "$PHONE" || say "Using USB. Wi-Fi access wasn't renewed: $WHY"
+  fi
+  prepare_scrcpy; mkdir -p "$LOGS"
+  # use the PC's own adb: a second version would restart the adb server and drop other devices
+  ADB=$(command -v adb) SCRCPY_SERVER_PATH=$SCRCPY/scrcpy-server SCRCPY_ICON_PATH=$ROOT/icons/android-mirroring.png \
+    setsid stdbuf -oL "$SCRCPY/scrcpy" --serial "$PHONE" --window-title "Android Mirroring" "$@" </dev/null >"$LOGS/phone.log" 2>&1 &
+  pid=$!
+  for i in $(seq 1 50); do
+    grep -qE 'Texture.*: [0-9]+x' "$LOGS/phone.log" && { say "Showing the phone on this PC. Close its window to stop."; return; }
+    kill -0 "$pid" 2>/dev/null || die "the phone couldn't be shown: $(grep -E 'ERROR|unrecognized|requires' "$LOGS/phone.log" | head -1 | sed -E 's/^ERROR: *//; s/^[^ ]*scrcpy: //'). See: android-mirroring logs"
+    sleep 0.5
+  done
+  say "Started, but no picture yet. Unlock the phone. If nothing appears, see: android-mirroring logs"
+}
+phone_stop() {
+  local pid i; pid=$(phone_pid)
+  [ -n "$pid" ] || { say "Not running."; return; }
+  kill -TERM "$pid"; for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+  kill -0 "$pid" 2>/dev/null && die "scrcpy (process $pid) didn't close within 5 seconds"
+  say "Stopped."
+}
+
+# --- commands ------------------------------------------------------------
+cmd_check() {
+  local PHONE= WHY=
+  if [ -x "$SCRCPY/scrcpy" ]; then row ok "scrcpy is ready"; else row note "scrcpy will be downloaded on the first start"; fi
+  if [ -n "$(phone_pid)" ]; then row on "showing the phone on this PC"
+  elif ! phone_find; then row FIX "$WHY"; return 1
+  elif [[ $PHONE == *:* || $PHONE == *._adb-tls* ]]; then row ok "phone ready over Wi-Fi"
+  else row ok "phone ready over USB"; fi
+}
+cmd_launcher() {
+  mkdir -p "${LAUNCHER%/*}" "${ICON%/*}"; cp "$ROOT/icons/android-mirroring.svg" "$ICON"
+  cat > "$LAUNCHER" <<D
+[Desktop Entry]
+Type=Application
+Name=Android Mirroring
+Comment=Show and control your Android phone on this PC
+Exec="$ROOT/android-mirroring" start --fullscreen
+Icon=android-mirroring
+StartupWMClass=scrcpy
+Categories=Utility;
+Keywords=android;phone;mirror;scrcpy;
+D
+  say "Added Android Mirroring to the app list ($LAUNCHER)."
+}
+cmd_uninstall() {
+  local dry= yes= a r
+  for a in "$@"; do case $a in --dry-run) dry=1 ;; --yes) yes=1 ;; *) die "unknown option for uninstall: $a" ;; esac; done
+  say "This will close the phone window and turn off Wi-Fi access from setup, and delete the launcher and its icon, $PHONE_ID, $PHONE_WIFI, $VENDOR and $LOGS"
+  [ -n "$dry" ] && { say "Dry run: nothing was changed."; return; }
+  if [ -z "$yes" ]; then read -rp "Continue? [y/N] " r || die "not confirmed; nothing changed"; [[ $r == [yY]* ]] || die "cancelled; nothing changed"; fi
+  phone_stop; [ ! -f "$PHONE_WIFI" ] || wifi_off; rm -f "$LAUNCHER" "$ICON" "$PHONE_ID"; rm -rf "$VENDOR" "$LOGS"
+  say "Removed. On the phone, forget this PC under Developer options > Wireless debugging > Paired devices."
+  say "You can now delete $ROOT."
+}
+
+c=${1:-}; shift || true
+case $c in
+  setup) phone_setup "$@" ;; wifi-off) wifi_off ;;
+  start) phone_start "$@" ;; pair) phone_pair "$@" ;; check) cmd_check ;; stop) phone_stop ;;
+  logs) cat "$LOGS/phone.log" 2>/dev/null || say "no log yet" ;; launcher) cmd_launcher ;; uninstall) cmd_uninstall "$@" ;;
+  _phone-find) PHONE= WHY=; phone_find && echo "$PHONE" || { echo "$WHY"; exit 1; } ;;  # these four are for lib/phone-window.py
+  _wifi-on) PHONE= WHY=; wifi_on "${1:-}" || die "$WHY" ;;
+  _pairing-address) mdns _adb-tls-pairing._tcp | awk -v n="${1:-}" '$1==n {print $2; exit}' ;;
+  _pair-with) pair_with "$1" ;;
+  -h|--help|help) usage ;; '') usage; exit 2 ;;
+  *) echo "android-mirroring: unknown command: $c" >&2; usage >&2; exit 2 ;;
+esac

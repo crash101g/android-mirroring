@@ -1,0 +1,6 @@
+vendor/
+logs/
+phone-id
+phone-wifi
+CHANGES.md
+__pycache__/
