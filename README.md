@@ -3,13 +3,30 @@
 Shows your Android phone on a Linux PC, over Wi-Fi or USB, using [scrcpy](https://github.com/Genymobile/scrcpy).
 There's no app to install on the phone.
 
-## Set up (once)
+## Install
 
-1. Add the app icon: `./android-mirroring launcher`
-2. Open **Android Mirroring** from the app list and follow the steps. It checks this PC, shows you how to turn on
-   Developer options and Wireless debugging on the phone, and gives you a QR code to scan.
+You need a 64-bit Intel or AMD PC (x86_64) running Linux, and a phone with Android 11 or later for Wireless debugging.
+It has only been tested on Pop!_OS 24.04 (COSMIC) with a Pixel 8 Pro. Ubuntu and other Debian-based systems may work
+too. On other phones, some menu names differ.
 
-The icon points to this folder. If you move the folder, run step 1 again.
+Put the project somewhere you'll keep it, then add the app icon:
+
+```
+sudo apt install git adb curl avahi-utils python3-gi gir1.2-gtk-4.0
+git clone https://github.com/crash101g/android-mirroring.git
+cd android-mirroring
+./android-mirroring launcher
+```
+
+The first start downloads scrcpy 5.2 from its GitHub releases and checks it against the checksum in `SHA256SUMS`.
+
+The icon points to this folder. If you move the folder, run `./android-mirroring launcher` again. To update, run
+`git pull` in the folder.
+
+## Set up your phone (once)
+
+Open **Android Mirroring** from the app list and follow the steps. It shows you how to turn on Developer options and
+Wireless debugging on the phone, and gives you a QR code to scan.
 
 ## Every day
 
