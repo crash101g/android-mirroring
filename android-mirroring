@@ -1,5 +1,6 @@
 #!/bin/bash
 # android-mirroring: show and control an Android phone on this PC, over Wi-Fi or USB, using scrcpy.
+# It's like AirPlay screen mirroring from an iPhone, but for Android phones and Linux PCs. It doesn't use AirPlay itself.
 set -u
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 VENDOR=$ROOT/vendor LOGS=$ROOT/logs

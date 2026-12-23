@@ -3,10 +3,28 @@
 Shows your Android phone on a Linux PC, over Wi-Fi or USB, using [scrcpy](https://github.com/Genymobile/scrcpy).
 There's no app to install on the phone.
 
+**Think of it as AirPlay screen mirroring from an iPhone, but for Android phones and Linux PCs.** Your phone's screen
+and sound play on the PC over Wi-Fi. If you switch on control, you can also use the phone with the PC's mouse and
+keyboard, much like iPhone Mirroring on a Mac.
+
+![An Android phone next to a PC monitor that shows the same phone screen in a window](screenshots/simulated-window.png)
+
+*Simulated picture: the phone's screen in a window on the PC.*
+
+## Screenshots
+
+![The phone's screen filling the height of the monitor, with the menu open at the top left](screenshots/simulated-full-screen.png)
+
+*Full screen with the menu open and control switched on. The phone's screen is simulated. The menu is real.*
+
 ![Two setup steps, turning on Wireless debugging and scanning a QR code, and the menu with the switch for mouse and keyboard control](screenshots/setup-and-menu.png)
 
 *Two of the setup steps, and the menu that appears over the phone's picture. The code shown is an example. The app makes
 a new one each time.*
+
+![The How to use page, listing the shortcuts and how to control the phone](screenshots/how-to-use.png)
+
+*The instructions shown the first time you open the app.*
 
 ## Install
 
@@ -65,3 +83,9 @@ Right-click the app icon to open the phone with control already on, set up anoth
 
 Run `./android-mirroring help` for the full list. `setup` is another way to connect, with a USB cable and USB debugging
 instead of Wireless debugging. `uninstall` undoes what the app set up on this PC.
+
+## About the comparison
+
+This project isn't made by or connected to Apple or Google. It doesn't use AirPlay, and it doesn't work with iPhones. It
+uses scrcpy and Android's own debugging connection. AirPlay, iPhone and Mac are trademarks of Apple Inc. Android is a
+trademark of Google LLC.
