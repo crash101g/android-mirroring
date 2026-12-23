@@ -7,6 +7,7 @@ SCRCPY_URL=https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-li
 SCRCPY_TGZ=$VENDOR/scrcpy-linux-x86_64-v5.2.tar.gz
 SCRCPY=$VENDOR/scrcpy-linux-x86_64-v5.2
 PHONE_ID=$ROOT/phone-id  # the name of the phone paired over Wi-Fi
+GUIDE_SEEN=$ROOT/guide-seen  # exists once the how-to page has been shown
 PHONE_WIFI=$ROOT/phone-wifi  # "usb-serial serial ip:port" of the phone set up by USB to work over Wi-Fi
 LAUNCHER=$HOME/.local/share/applications/android-mirroring.desktop
 ICON=$HOME/.local/share/icons/hicolor/scalable/apps/android-mirroring.svg
@@ -20,8 +21,9 @@ android-mirroring - show and control an Android phone on this PC
   android-mirroring wifi-off         Stop allowing Wi-Fi access that setup turned on
   android-mirroring start [options]  Show the phone, by USB or Wi-Fi. Options go to
                                      scrcpy, for example --fullscreen
-  android-mirroring pair [--code]    Pair a phone over Wi-Fi (once) with a QR code,
+  android-mirroring pair [--code]    Pair a phone over Wi-Fi (once) in a step-by-step window,
                                      or with a 6-digit code in the terminal
+  android-mirroring guide            Show how to use it, in a window
   android-mirroring check            Say whether the phone is ready
   android-mirroring stop             Close the phone window
   android-mirroring logs             Show the log from the last run
@@ -29,7 +31,8 @@ android-mirroring - show and control an Android phone on this PC
   android-mirroring uninstall [--dry-run] [--yes]
                                      Undo what it set up. --dry-run only lists it
 
-While it's open: F11 switches full-screen, left Alt+Q closes it.
+While it's open: Escape leaves full screen, F11 switches it, and left Alt+Q closes the phone.
+With --no-control, double-clicking the picture switches full screen too.
 H
 }
 note() { # desktop message when started from the launcher, where there's no terminal
@@ -171,11 +174,11 @@ pair_with() { # address, with the code on stdin: pair, and remember which phone 
   id=$(sed -nE 's/.*Successfully paired.*\[guid=([A-Za-z0-9_-]+)\].*/\1/p' <<<"$out")
   [ -n "$id" ] && echo "$id" > "$PHONE_ID"
 }
-have_window() { [ -z "${MIRROR_NO_WINDOW:-}" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && command -v avahi-browse >/dev/null && command -v adb >/dev/null &&
+have_window() { [ -z "${MIRROR_NO_WINDOW:-}" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] &&
   /usr/bin/python3 -I -c 'import gi; gi.require_version("Gtk", "4.0")' 2>/dev/null; }
 phone_window() { exec /usr/bin/python3 "$ROOT/lib/phone-window.py" "$ROOT/android-mirroring" "$@"; }
 phone_pair() {
-  [ "${1:-}" != --code ] && have_window && phone_window --pair --fullscreen
+  [ "${1:-}" != --code ] && have_window && phone_window --pair --fullscreen --no-control
   local addr= i code PHONE= WHY=
   command -v adb >/dev/null || die "adb isn't installed (sudo apt install adb)"
   command -v avahi-browse >/dev/null || die "avahi-browse isn't installed (sudo apt install avahi-utils)"
@@ -198,14 +201,19 @@ phone_pair() {
   for i in 1 2 3 4; do phone_wifi && { say "Connected. Run: android-mirroring start"; return; }; sleep 1; done
   say "Paired, but not connected yet: $WHY"
 }
-phone_setup() {
-  local wifi=ask a missing= PHONE= WHY= last= i r
-  for a in "$@"; do case $a in --wifi) wifi=yes ;; --no-wifi) wifi=no ;; *) die "unknown option for setup: $a" ;; esac; done
-  say "1. Checking this PC"
+tools_missing() { # the packages to install, each with a space before it
+  local missing=
   command -v adb >/dev/null || missing="$missing adb"
   command -v curl >/dev/null || missing="$missing curl"
   command -v avahi-browse >/dev/null || missing="$missing avahi-utils"
   /usr/bin/python3 -I -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' 2>/dev/null || missing="$missing python3-gi gir1.2-gtk-4.0"
+  echo "$missing"
+}
+phone_setup() {
+  local wifi=ask a missing= PHONE= WHY= last= i r
+  for a in "$@"; do case $a in --wifi) wifi=yes ;; --no-wifi) wifi=no ;; *) die "unknown option for setup: $a" ;; esac; done
+  say "1. Checking this PC"
+  missing=$(tools_missing)
   if [ -n "$missing" ]; then
     say "   Some tools are missing. Install them with:"
     say "     sudo apt install$missing"
@@ -272,9 +280,15 @@ phone_start() {
   fi
   prepare_scrcpy; mkdir -p "$LOGS"
   # use the PC's own adb: a second version would restart the adb server and drop other devices
+  # Escape and double-click need an X11 window: Wayland doesn't let lib/fullscreen-keys.py see another program's keys
+  local driver=${SDL_VIDEO_DRIVER:-} double=
+  [ -n "$driver" ] || [ -z "${DISPLAY:-}" ] || driver=x11
+  [ -z "$driver" ] || export SDL_VIDEO_DRIVER="$driver"
+  [[ " $* " != *" --no-control "* ]] || double=--double-click  # otherwise double-clicks belong to the phone
   ADB=$(command -v adb) SCRCPY_SERVER_PATH=$SCRCPY/scrcpy-server SCRCPY_ICON_PATH=$ROOT/icons/android-mirroring.png \
     setsid stdbuf -oL "$SCRCPY/scrcpy" --serial "$PHONE" --window-title "Android Mirroring" "$@" </dev/null >"$LOGS/phone.log" 2>&1 &
   pid=$!
+  [ "$driver" != x11 ] || setsid /usr/bin/python3 -I "$ROOT/lib/fullscreen-keys.py" "$pid" $double </dev/null >"$LOGS/keys.log" 2>&1 &
   for i in $(seq 1 50); do
     grep -qE 'Texture.*: [0-9]+x' "$LOGS/phone.log" && { say "Showing the phone on this PC. Close its window to stop."; return; }
     kill -0 "$pid" 2>/dev/null || die "the phone couldn't be shown: $(grep -E 'ERROR|unrecognized|requires' "$LOGS/phone.log" | head -1 | sed -E 's/^ERROR: *//; s/^[^ ]*scrcpy: //'). See: android-mirroring logs"
@@ -290,6 +304,11 @@ phone_stop() {
   say "Stopped."
 }
 
+phone_guide() { have_window || { usage; return; }; phone_window --guide "$@"; }
+phone_open() { # what the app icon runs: the first time, show how to use it
+  [ -e "$GUIDE_SEEN" ] || [ -n "$(phone_pid)" ] || ! have_window || phone_guide "$@"
+  phone_start "$@"
+}
 # --- commands ------------------------------------------------------------
 cmd_check() {
   local PHONE= WHY=
@@ -305,32 +324,50 @@ cmd_launcher() {
 [Desktop Entry]
 Type=Application
 Name=Android Mirroring
-Comment=Show and control your Android phone on this PC
-Exec="$ROOT/android-mirroring" start --fullscreen
+Comment=Show your Android phone on this PC
+Exec="$ROOT/android-mirroring" _open --fullscreen --no-control
 Icon=android-mirroring
 StartupWMClass=scrcpy
 Categories=Utility;
-Keywords=android;phone;mirror;scrcpy;
+Keywords=android;phone;mirror;cast;scrcpy;
+Actions=guide;control;setup;
+
+[Desktop Action guide]
+Name=How to use
+Exec="$ROOT/android-mirroring" guide
+
+[Desktop Action control]
+Name=Show and control the phone
+Exec="$ROOT/android-mirroring" start --fullscreen
+
+[Desktop Action setup]
+Name=Set up a phone
+Exec="$ROOT/android-mirroring" pair
 D
   say "Added Android Mirroring to the app list ($LAUNCHER)."
 }
 cmd_uninstall() {
   local dry= yes= a r
   for a in "$@"; do case $a in --dry-run) dry=1 ;; --yes) yes=1 ;; *) die "unknown option for uninstall: $a" ;; esac; done
-  say "This will close the phone window and turn off Wi-Fi access from setup, and delete the launcher and its icon, $PHONE_ID, $PHONE_WIFI, $VENDOR and $LOGS"
+  say "This will close the phone window and turn off Wi-Fi access from setup, and delete the launcher and its icon, $PHONE_ID, $PHONE_WIFI, $GUIDE_SEEN, $VENDOR and $LOGS"
   [ -n "$dry" ] && { say "Dry run: nothing was changed."; return; }
   if [ -z "$yes" ]; then read -rp "Continue? [y/N] " r || die "not confirmed; nothing changed"; [[ $r == [yY]* ]] || die "cancelled; nothing changed"; fi
-  phone_stop; [ ! -f "$PHONE_WIFI" ] || wifi_off; rm -f "$LAUNCHER" "$ICON" "$PHONE_ID"; rm -rf "$VENDOR" "$LOGS"
+  phone_stop; [ ! -f "$PHONE_WIFI" ] || wifi_off; rm -f "$LAUNCHER" "$ICON" "$PHONE_ID" "$GUIDE_SEEN"; rm -rf "$VENDOR" "$LOGS"
   say "Removed. On the phone, forget this PC under Developer options > Wireless debugging > Paired devices."
   say "You can now delete $ROOT."
 }
 
 c=${1:-}; shift || true
 case $c in
+  guide) phone_guide --fullscreen --no-control ;; _open) phone_open "$@" ;;
   setup) phone_setup "$@" ;; wifi-off) wifi_off ;;
   start) phone_start "$@" ;; pair) phone_pair "$@" ;; check) cmd_check ;; stop) phone_stop ;;
   logs) cat "$LOGS/phone.log" 2>/dev/null || say "no log yet" ;; launcher) cmd_launcher ;; uninstall) cmd_uninstall "$@" ;;
-  _phone-find) PHONE= WHY=; phone_find && echo "$PHONE" || { echo "$WHY"; exit 1; } ;;  # these four are for lib/phone-window.py
+  _phone-find) PHONE= WHY=; phone_find && echo "$PHONE" || { echo "$WHY"; exit 1; } ;;  # the rest are for lib/phone-window.py
+  _tools) tools_missing ;;
+  _install-tools) t=$(tools_missing); [ -z "$t" ] || pkexec apt-get install -y $t ;;
+  _prepare) prepare_scrcpy ;;
+  _wireless-on) [ -n "$(mdns _adb-tls-connect._tcp)" ] ;;
   _wifi-on) PHONE= WHY=; wifi_on "${1:-}" || die "$WHY" ;;
   _pairing-address) mdns _adb-tls-pairing._tcp | awk -v n="${1:-}" '$1==n {print $2; exit}' ;;
   _pair-with) pair_with "$1" ;;

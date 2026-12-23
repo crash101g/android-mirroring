@@ -2,5 +2,6 @@ vendor/
 logs/
 phone-id
 phone-wifi
+guide-seen
 CHANGES.md
 __pycache__/
