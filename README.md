@@ -3,6 +3,11 @@
 Shows your Android phone on a Linux PC, over Wi-Fi or USB, using [scrcpy](https://github.com/Genymobile/scrcpy).
 There's no app to install on the phone.
 
+![Two setup steps, turning on Wireless debugging and scanning a QR code, and the menu with the switch for mouse and keyboard control](screenshots/setup-and-menu.png)
+
+*Two of the setup steps, and the menu that appears over the phone's picture. The code shown is an example. The app makes
+a new one each time.*
+
 ## Install
 
 You need a 64-bit Intel or AMD PC (x86_64) running Linux, and a phone with Android 11 or later for Wireless debugging.
