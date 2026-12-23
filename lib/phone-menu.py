@@ -4,6 +4,7 @@
 scrcpy has none of these. The menu is a small window placed inside scrcpy's own, so it moves with it and shows in
 full screen. It's hidden until the mouse moves near an edge or its corner. For full screen this sends scrcpy its F11 key. Escape is caught only in full screen or while the menu
 is open, and clicks only when view-only or while the menu is open, so that they reach the phone otherwise.
+It also counts scrcpy's sound cuts in its log, and if they're frequent the button offers more smoothness, once.
 It needs scrcpy to run as an X11 window. It stops when scrcpy does.
 Usage: phone-menu.py <scrcpy process id> <android-mirroring script> <phone serial> [scrcpy options...]
 """
@@ -11,6 +12,10 @@ import ctypes as C, os, select, signal, subprocess, sys, time
 
 PID, SCRIPT, SERIAL, ARGS = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
 VIEW_ONLY = "--no-control" in ARGS or "-n" in ARGS
+LEVELS = ("quick", "normal", "smoother", "smoothest")
+LEVEL = os.environ.get("MIRROR_SMOOTHNESS", "normal")
+LOG = os.environ.get("MIRROR_LOG", "")
+CUTS, CUT_WINDOW = 10, 30  # this many sound cuts within this many seconds bring up the hint
 KEY_PRESS, BUTTON_PRESS, EXPOSE, CONFIGURE_NOTIFY, PROPERTY_NOTIFY = 2, 4, 12, 22, 28
 ANY_MODIFIER, ASYNC, DOUBLE_CLICK_MS = 1 << 15, 1, 400
 UL, Win, Ptr = C.c_ulong, C.c_ulong, C.c_void_p
@@ -62,7 +67,8 @@ for name, result, args in (
         ("surface_destroy", None, [Ptr]), ("push_group", None, [Ptr]), ("pop_group_to_source", None, [Ptr]),
         ("set_source_rgb", None, [Ptr, D, D, D]), ("paint", None, [Ptr]), ("fill", None, [Ptr]),
         ("rectangle", None, [Ptr, D, D, D, D]), ("move_to", None, [Ptr, D, D]), ("set_font_size", None, [Ptr, D]),
-        ("show_text", None, [Ptr, C.c_char_p]), ("select_font_face", None, [Ptr, C.c_char_p, C.c_int, C.c_int])):
+        ("show_text", None, [Ptr, C.c_char_p]), ("select_font_face", None, [Ptr, C.c_char_p, C.c_int, C.c_int]),
+        ("text_extents", None, [Ptr, C.c_char_p, Ptr])):
     f = getattr(K, "cairo_" + name)
     f.restype, f.argtypes = result, args
 ignore = C.CFUNCTYPE(C.c_int, Ptr, Ptr)(lambda *_: 0)  # the window can vanish at any moment
@@ -136,8 +142,14 @@ def size(w):
 
 
 def items():
-    return (("Mouse and keyboard control", toggle_control), ("Leave full screen" if caught else "Full screen", switch),
-            ("How to use", guide), ("Close", close))
+    return (("Mouse and keyboard control", toggle_control), ("Smoothness", None),
+            ("Leave full screen" if caught else "Full screen", switch), ("How to use", guide), ("Close", close))
+
+
+def hint_text():
+    if LEVEL == LEVELS[-1]:
+        return "Sound skipping. A USB cable is steadiest"
+    return "Sound skipping? Click to make it smoother"
 
 
 def shape():
@@ -146,14 +158,37 @@ def shape():
         return min(WIDTH, max(px(120), size(win)[0] - 2 * EDGE)), ROW * (len(items()) + 1)
     if busy:
         return px(130), px(34)
+    if hint:
+        return min(px(330), max(px(120), size(win)[0] - 2 * EDGE)), px(34)
     wide, high = size(win)
     return (px(96) if wide > high else px(34)), px(34)
 
 
 def text(c, x, y, words, high=15):
+    """Draw words with their baseline at y, and return how far they reach to the right."""
     K.cairo_set_font_size(c, high * SCALE)
     K.cairo_move_to(c, x, y)
     K.cairo_show_text(c, words.encode())
+    reach = (C.c_double * 6)()  # cairo_text_extents_t: x_bearing, y_bearing, width, height, x_advance, y_advance
+    K.cairo_text_extents(c, words.encode(), reach)
+    return x + reach[4]
+
+
+SMOOTH_ROW, SEGMENT, GAP = 2, 20, 3  # the smoothness bar: which row, and each level's width and the space between
+
+
+def segments(wide):
+    """The left edge of each level's segment in the smoothness bar, which sits at the row's right end."""
+    left = wide - px(12) - len(LEVELS) * px(SEGMENT) - (len(LEVELS) - 1) * px(GAP)
+    return [left + i * px(SEGMENT + GAP) for i in range(len(LEVELS))]
+
+
+def segment_at(x, wide):
+    """Which level a click at x picks in the smoothness bar, or None if it's left of the bar."""
+    edges = segments(wide)
+    if x < edges[0] - px(GAP):
+        return None
+    return LEVELS[max(0, min(len(LEVELS) - 1, (x - edges[0] + px(GAP) // 2) // px(SEGMENT + GAP)))]
 
 
 def draw():
@@ -171,7 +206,9 @@ def draw():
         for i in range(3):  # the three-line menu sign
             K.cairo_rectangle(c, px(9), px(10 + 6 * i) + (px(2) if is_open else 0), px(16), px(2))
         K.cairo_fill(c)
-        if is_open or wide > px(34):
+        if hint and not is_open:
+            text(c, px(34), px(22), hint_text(), 13)
+        elif is_open or wide > px(34):
             text(c, px(34), px(24 if is_open else 22), "Menu")
     if is_open:
         for i, (label, _) in enumerate(items(), 1):
@@ -179,7 +216,16 @@ def draw():
             K.cairo_rectangle(c, 0, i * ROW, wide, 1)
             K.cairo_fill(c)
             K.cairo_set_source_rgb(c, 1, 1, 1)
-            text(c, px(12), i * ROW + px(24), label)
+            reach = text(c, px(12), i * ROW + px(24), label)
+            if i == SMOOTH_ROW:  # the level bar: segments up to the chosen level are lit
+                K.cairo_set_source_rgb(c, .65, .65, .7)
+                text(c, reach + px(8), i * ROW + px(24), LEVEL.capitalize() if LEVEL in LEVELS else "Normal", 13)
+                chosen = LEVELS.index(LEVEL) if LEVEL in LEVELS else 1
+                for n, left in enumerate(segments(wide)):
+                    K.cairo_set_source_rgb(c, *((.2, .55, .95) if n <= chosen else (.45, .45, .48)))
+                    K.cairo_rectangle(c, left, i * ROW + px(12 + (len(LEVELS) - 1 - n) * 2),
+                                      px(SEGMENT), px(14 - (len(LEVELS) - 1 - n) * 2))  # rising, like a signal meter
+                    K.cairo_fill(c)
             if i == 1:  # the on/off switch
                 left, top = wide - px(52), i * ROW + px(9)
                 K.cairo_set_source_rgb(c, *((.45, .45, .48) if VIEW_ONLY else (.2, .55, .95)))
@@ -235,6 +281,8 @@ def reveal():
             hide_at = min(hide_at, now + LINGER)
     if busy:
         hide_at = now + LINGER
+    if hint:
+        hide_at = max(hide_at, hint_until)
     if is_open and now >= hide_at:
         is_open = False
         refresh()
@@ -259,8 +307,8 @@ def run(*args, **env):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def toggle_control():
-    """scrcpy can't change this while it runs, so open the phone again the other way, looking the same."""
+def reopen(view_only):
+    """scrcpy can't change its options while it runs, so open the phone again, looking the same."""
     global busy
     if busy:
         return
@@ -271,7 +319,45 @@ def toggle_control():
         keep.append("--fullscreen")
     else:
         keep += ["--window-width=%d" % size(win)[0], "--window-height=%d" % size(win)[1]]
-    run("_restart", *keep, *([] if VIEW_ONLY else ["--no-control"]), MIRROR_SERIAL=SERIAL)
+    run("_restart", *keep, *(["--no-control"] if view_only else []), MIRROR_SERIAL=SERIAL)
+
+
+def toggle_control():
+    reopen(not VIEW_ONLY)
+
+
+def set_smoothness(level):
+    subprocess.run([SCRIPT, "smoothness", level], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=10)
+    reopen(VIEW_ONLY)
+
+
+def smoother():
+    if LEVEL != LEVELS[-1]:
+        set_smoothness(LEVELS[min(LEVELS.index(LEVEL) + 1, len(LEVELS) - 1)] if LEVEL in LEVELS else "smoother")
+
+
+def watch_cuts():
+    """Read what scrcpy added to its log; offer the hint once if the sound was cut often."""
+    global log_at, hint, hint_shown, hint_until
+    now = time.monotonic()
+    try:
+        with open(LOG, "rb") as f:
+            f.seek(log_at)
+            new = f.read()
+            log_at = f.tell()
+    except OSError:
+        return
+    cuts.extend([now] * new.count(b"Buffering threshold exceeded"))
+    while cuts and cuts[0] < now - CUT_WINDOW:
+        cuts.pop(0)
+    if len(cuts) >= CUTS and not hint_shown and not busy:
+        hint = hint_shown = True
+        hint_until = now + HINT_SECONDS
+        refresh()
+    elif hint and now >= hint_until:
+        hint = False
+        refresh()
 
 
 def guide():
@@ -285,11 +371,26 @@ def close():
 
 
 def click(x, y, when):
-    global is_open, last, hide_at
+    global is_open, last, hide_at, hint
     wide, high = shape()
     inside = visible and EDGE <= x < EDGE + wide and EDGE <= y < EDGE + high
-    if is_open:
+    if hint and inside and not is_open:
+        hint, last = False, 0
+        if LEVEL != LEVELS[-1]:
+            smoother()
+        refresh()
+    elif is_open:
         row = (y - EDGE) // ROW if inside else 0
+        if row == SMOOTH_ROW:
+            level = segment_at(x - EDGE, wide)
+            if level is None:  # on the words: leave the menu open
+                hide_at = time.monotonic() + READING
+                return
+            is_open, last = False, 0
+            if level != LEVEL:
+                set_smoothness(level)
+            refresh()
+            return
         action = items()[row - 1][1] if row else None
         is_open, last = False, 0
         if action:
@@ -307,6 +408,11 @@ def click(x, y, when):
 
 
 escape = False
+hint, hint_shown, hint_until, cuts, log_at, checked, HINT_SECONDS = False, False, 0, [], 0, 0, 15
+try:
+    log_at = os.path.getsize(LOG)  # count only cuts from now on, not those from scrcpy starting up
+except OSError:
+    pass
 menu = X.XCreateWindow(d, win, EDGE, EDGE, px(34), px(34), 0, X.XDefaultDepth(d, screen), 1, X.XDefaultVisual(d, screen),
                        1 << 1 | 1 << 3 | 1 << 11 | 1 << 13,  # background, border, events, colormap
                        C.byref(Attributes(background_pixel=0x212126, event_mask=1 << 2 | 1 << 15,
@@ -315,6 +421,9 @@ X.XSelectInput(d, win, 1 << 22 | 1 << 17)  # property and size changes
 refresh()
 hide_at = time.monotonic() + 4  # show it at first, so that people know it's there
 while alive():
+    if LOG and time.monotonic() - checked >= 1:
+        checked = time.monotonic()
+        watch_cuts()
     reveal()
     X.XFlush(d)
     if not X.XPending(d):

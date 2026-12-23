@@ -9,6 +9,7 @@ SCRCPY_TGZ=$VENDOR/scrcpy-linux-x86_64-v5.2.tar.gz
 SCRCPY=$VENDOR/scrcpy-linux-x86_64-v5.2
 PHONE_ID=$ROOT/phone-id  # the name of the phone paired over Wi-Fi
 GUIDE_SEEN=$ROOT/guide-seen  # exists once the how-to page has been shown
+SMOOTHNESS=$ROOT/smoothness  # how much sound and picture to hold back over Wi-Fi: quick, normal, smoother or smoothest
 PHONE_WIFI=$ROOT/phone-wifi  # "usb-serial serial ip:port" of the phone set up by USB to work over Wi-Fi
 LAUNCHER=$HOME/.local/share/applications/android-mirroring.desktop
 ICON=$HOME/.local/share/icons/hicolor/scalable/apps/android-mirroring.svg
@@ -25,7 +26,10 @@ android-mirroring - show and control an Android phone on this PC
   android-mirroring pair [--code]    Pair a phone over Wi-Fi (once) in a step-by-step window,
                                      or with a 6-digit code in the terminal
   android-mirroring guide            Show how to use it, in a window
-  android-mirroring check            Say whether the phone is ready
+  android-mirroring smoothness [quick | normal | smoother | smoothest]
+                                     Over Wi-Fi, hold back more sound and picture so they don't
+                                     skip, at the cost of more delay. With no level, say which is set
+  android-mirroring check            Say whether the phone is ready, and whether the sound skipped
   android-mirroring stop             Close the phone window
   android-mirroring logs             Show the log from the last run
   android-mirroring launcher         Add Android Mirroring to the app list
@@ -33,8 +37,8 @@ android-mirroring - show and control an Android phone on this PC
                                      Undo what it set up. --dry-run only lists it
 
 While it's open: Escape leaves full screen, F11 switches it, and left Alt+Q closes the phone.
-The Menu button turns mouse and keyboard control on or off. Move the mouse to an
-edge of the picture to see it. When control is off,
+The Menu button turns mouse and keyboard control on or off, and sets the smoothness.
+Move the mouse to an edge of the picture to see it. When control is off,
 double-clicking the picture switches full screen too.
 H
 }
@@ -270,6 +274,42 @@ prepare_scrcpy() {
   tar -xzf "$SCRCPY_TGZ" -C "$tmp" && [ -x "$tmp/${SCRCPY##*/}/scrcpy" ] || { rm -rf "$tmp"; die "could not unpack scrcpy"; }
   rm -rf "$SCRCPY"; mv "$tmp/${SCRCPY##*/}" "$SCRCPY"; rmdir "$tmp"
 }
+# --- smoothness ------------------------------------------------------------
+# View-only is mostly for watching video, where delay doesn't matter: hold back sound, and the picture by nearly as much
+# so that they stay in step. With control the picture must stay quick, so it's held back only at the top two levels,
+# and the sound then trails it.
+buffers() { # <level> view|control: scrcpy options
+  case $1:$2 in
+    quick:view) echo --audio-buffer=120 --video-buffer=40 ;; quick:control) echo --audio-buffer=70 ;;
+    smoother:view) echo --audio-buffer=500 --video-buffer=450 ;; smoother:control) echo --audio-buffer=400 --video-buffer=100 ;;
+    smoothest:view) echo --audio-buffer=800 --video-buffer=750 ;; smoothest:control) echo --audio-buffer=600 --video-buffer=250 ;;
+    *:view) echo --audio-buffer=300 --video-buffer=250 ;; *) echo --audio-buffer=200 ;;
+  esac
+}
+smoothness() { local l; l=$(cat "$SMOOTHNESS" 2>/dev/null); case $l in quick|smoother|smoothest) echo "$l" ;; *) echo normal ;; esac; }
+skips() { grep -c 'skipping [0-9]* samples' "$LOGS/phone.log" 2>/dev/null || true; }  # sound cuts in the last run
+cmd_smoothness() {
+  case ${1:-} in
+    '') local l; l=$(smoothness)
+        say "Smoothness: $l. Over Wi-Fi, when view-only: $(buffers "$l" view); with control: $(buffers "$l" control)"
+        say "Choose: quick (least delay, may skip), normal, smoother or smoothest (most delay, steadiest)."
+        say "It takes effect the next time the phone opens, or from the menu over the phone's picture straight away." ;;
+    quick|normal|smoother|smoothest) if [ "$1" = normal ]; then rm -f "$SMOOTHNESS"; else echo "$1" > "$SMOOTHNESS"; fi
+        say "Smoothness set to $1. It takes effect the next time the phone opens." ;;
+    *) die "unknown smoothness: $1 (choose quick, normal, smoother or smoothest)" ;;
+  esac
+}
+suggest() { # after a run: if the sound was cut often, say what helps
+  local n l; n=$(skips); l=$(smoothness)
+  [ "${n:-0}" -ge 10 ] || return 0
+  case $l in
+    quick) say "   Try: android-mirroring smoothness normal" ;;
+    normal) say "   Try: android-mirroring smoothness smoother" ;;
+    smoother) say "   Try: android-mirroring smoothness smoothest" ;;
+    *) say "   Smoothness is already at its highest. A USB cable is steadiest." ;;
+  esac
+  say "   On the PC, a High Performance power profile also stops its Wi-Fi from dozing."
+}
 phone_start() {
   local PHONE= WHY= pid i
   [ -z "$(phone_pid)" ] || { say "The phone is already showing on this PC."; return; }
@@ -283,12 +323,16 @@ phone_start() {
   fi
   prepare_scrcpy; mkdir -p "$LOGS"
   # use the PC's own adb: a second version would restart the adb server and drop other devices
-  # Wi-Fi delivers sound and picture unevenly, and scrcpy's 50 ms reserve of sound runs out. Hold more. Delaying the
-  # picture to match would make control feel slow, so only do that when view-only. Options from the user come later and win
-  local smooth=()
+  # Phones like the Pixel 8 Pro draw at 120 Hz, but a PC screen usually shows 60: the extra frames only load the
+  # desktop's compositor (which makes the picture judder), so cap them.
+  # Over Wi-Fi the phone's power saving stalls the stream for up to ~250 ms, then the held-back sound arrives in a burst.
+  # With a small buffer scrcpy throws that burst away ("Buffering threshold exceeded, skipping samples" at -V debug),
+  # which is heard as crackles and cuts: 82 cuts in 25 s at 70 ms, none at 300 ms on a Pixel 8 Pro. -V debug stays on so
+  # that lib/phone-menu.py and check can count the cuts and suggest more smoothness. USB is steady and needs none of it
+  local smooth=(--max-fps=60 -V debug) level; level=$(smoothness)
   if [[ $PHONE == *:* || $PHONE == *._adb-tls* ]]; then
-    if [[ " $* " == *" --no-control "* || " $* " == *" -n "* ]]; then smooth=(--audio-buffer=200 --video-buffer=150)
-    else smooth=(--audio-buffer=120); fi
+    if [[ " $* " == *" --no-control "* || " $* " == *" -n "* ]]; then smooth+=($(buffers "$level" view))
+    else smooth+=($(buffers "$level" control)); fi
   fi
   # the menu, Escape and double-click need an X11 window: Wayland doesn't let lib/phone-menu.py add to another program's
   local driver=${SDL_VIDEO_DRIVER:-}
@@ -297,7 +341,7 @@ phone_start() {
   ADB=$(command -v adb) SCRCPY_SERVER_PATH=$SCRCPY/scrcpy-server SCRCPY_ICON_PATH=$ROOT/icons/android-mirroring.png \
     setsid stdbuf -oL "$SCRCPY/scrcpy" --serial "$PHONE" --window-title "Android Mirroring" "${smooth[@]}" "$@" </dev/null >"$LOGS/phone.log" 2>&1 &
   pid=$!
-  [ "$driver" != x11 ] || setsid /usr/bin/python3 -I "$ROOT/lib/phone-menu.py" "$pid" "$ROOT/android-mirroring" "$PHONE" "$@" </dev/null >"$LOGS/menu.log" 2>&1 &
+  [ "$driver" != x11 ] || MIRROR_SMOOTHNESS=$level MIRROR_LOG=$LOGS/phone.log setsid /usr/bin/python3 -I "$ROOT/lib/phone-menu.py" "$pid" "$ROOT/android-mirroring" "$PHONE" "$@" </dev/null >"$LOGS/menu.log" 2>&1 &
   for i in $(seq 1 50); do
     grep -qE 'Texture.*: [0-9]+x' "$LOGS/phone.log" && { say "Showing the phone on this PC. Close its window to stop."; return; }
     kill -0 "$pid" 2>/dev/null || die "the phone couldn't be shown: $(grep -E 'ERROR|unrecognized|requires' "$LOGS/phone.log" | head -1 | sed -E 's/^ERROR: *//; s/^[^ ]*scrcpy: //'). See: android-mirroring logs"
@@ -326,6 +370,9 @@ cmd_check() {
   elif ! phone_find; then row FIX "$WHY"; return 1
   elif [[ $PHONE == *:* || $PHONE == *._adb-tls* ]]; then row ok "phone ready over Wi-Fi"
   else row ok "phone ready over USB"; fi
+  local n; n=$(skips); row info "smoothness: $(smoothness)"
+  if [ "${n:-0}" -ge 10 ]; then row tip "the sound was cut $n times since the phone last opened"; suggest
+  elif [ -s "$LOGS/phone.log" ]; then row ok "no sound cuts since the phone last opened"; fi
 }
 cmd_launcher() {
   mkdir -p "${LAUNCHER%/*}" "${ICON%/*}"; cp "$ROOT/icons/android-mirroring.svg" "$ICON"
@@ -358,10 +405,10 @@ D
 cmd_uninstall() {
   local dry= yes= a r
   for a in "$@"; do case $a in --dry-run) dry=1 ;; --yes) yes=1 ;; *) die "unknown option for uninstall: $a" ;; esac; done
-  say "This will close the phone window and turn off Wi-Fi access from setup, and delete the launcher and its icon, $PHONE_ID, $PHONE_WIFI, $GUIDE_SEEN, $VENDOR and $LOGS"
+  say "This will close the phone window and turn off Wi-Fi access from setup, and delete the launcher and its icon, $PHONE_ID, $PHONE_WIFI, $GUIDE_SEEN, $SMOOTHNESS, $VENDOR and $LOGS"
   [ -n "$dry" ] && { say "Dry run: nothing was changed."; return; }
   if [ -z "$yes" ]; then read -rp "Continue? [y/N] " r || die "not confirmed; nothing changed"; [[ $r == [yY]* ]] || die "cancelled; nothing changed"; fi
-  phone_stop; [ ! -f "$PHONE_WIFI" ] || wifi_off; rm -f "$LAUNCHER" "$ICON" "$PHONE_ID" "$GUIDE_SEEN"; rm -rf "$VENDOR" "$LOGS"
+  phone_stop; [ ! -f "$PHONE_WIFI" ] || wifi_off; rm -f "$LAUNCHER" "$ICON" "$PHONE_ID" "$GUIDE_SEEN" "$SMOOTHNESS"; rm -rf "$VENDOR" "$LOGS"
   say "Removed. On the phone, forget this PC under Developer options > Wireless debugging > Paired devices."
   say "You can now delete $ROOT."
 }
@@ -371,7 +418,7 @@ case $c in
   guide) phone_guide --fullscreen --no-control ;; _open) phone_open "$@" ;;
   _restart) phone_stop; phone_start "$@" ;;  # for lib/phone-menu.py
   setup) phone_setup "$@" ;; wifi-off) wifi_off ;;
-  start) phone_start "$@" ;; pair) phone_pair "$@" ;; check) cmd_check ;; stop) phone_stop ;;
+  start) phone_start "$@" ;; pair) phone_pair "$@" ;; check) cmd_check ;; smoothness) cmd_smoothness "$@" ;; stop) phone_stop ;;
   logs) cat "$LOGS/phone.log" 2>/dev/null || say "no log yet" ;; launcher) cmd_launcher ;; uninstall) cmd_uninstall "$@" ;;
   _phone-find) PHONE= WHY=; phone_find && echo "$PHONE" || { echo "$WHY"; exit 1; } ;;  # the rest are for lib/phone-window.py
   _tools) tools_missing ;;

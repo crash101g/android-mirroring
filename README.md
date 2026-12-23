@@ -63,6 +63,7 @@ Wireless debugging on the phone, and gives you a QR code to scan.
 | Leave full screen | Escape |
 | Switch full screen | Double-click the picture, or F11 |
 | Control the phone with this PC's mouse and keyboard | Move the mouse to an edge of the picture, then **Menu** (top left) > **Mouse and keyboard control** |
+| Make sound and picture steadier over Wi-Fi | **Menu** > click further right on the **Smoothness** bar |
 | Close it | Left Alt+Q, or close the window |
 
 Control is off each time you open the app. Switching it closes the phone and opens it again, which takes a few seconds.
@@ -75,8 +76,12 @@ Right-click the app icon to open the phone with control already on, set up anoth
 - **It keeps looking for the phone:** check that Wireless debugging is on, and that both are on the same Wi-Fi. Guest
   networks and VPNs often stop them seeing each other.
 - **The picture stops:** the phone's screen has turned off. Wake it, or set a longer screen timeout on the phone.
-- **The sound still skips over Wi-Fi:** hold more of it back, for example
-  `./android-mirroring start --fullscreen --no-control --audio-buffer=300 --video-buffer=250`. A USB cable is steadiest.
+- **The sound crackles, cuts out or the picture jumps over Wi-Fi:** raise the smoothness. It holds back more sound and
+  picture, so short Wi-Fi pauses don't reach you, at the cost of more delay. If the app notices the sound being cut, the
+  menu button offers it by itself. You can also click a level on the bar beside **Menu > Smoothness**: Quick,
+  Normal, Smoother or Smoothest, from left to right. Or use the terminal: `./android-mirroring smoothness smoother`. `./android-mirroring check` says how often
+  the sound was cut. On the PC, the **High Performance** power profile stops its Wi-Fi from dozing, which helps a lot.
+  A USB cable is steadiest.
 - **Anything else:** run `./android-mirroring check` or `./android-mirroring logs`.
 
 ## Other commands

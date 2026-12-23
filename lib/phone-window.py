@@ -33,6 +33,8 @@ PAGES = {
 
 <b>To control the phone from this PC,</b> move the mouse to an edge of the picture, click the <b>Menu</b> button that appears at the top left, and switch on <b>Mouse and keyboard control</b>. The phone closes and opens again to switch. It's off each time you open the app. While it's on, double-clicks go to the phone, so use F11.
 
+<b>If the sound crackles or the picture jumps over Wi-Fi,</b> open the <b>Menu</b> and click further right on the <b>Smoothness</b> bar to hold back more of them, at the cost of more delay. If the sound is being cut, the menu button offers this itself.
+
 The picture stops if the phone's screen turns off.
 
 <b>Right-click the app icon</b> to set up another phone or see this page again.""",
